@@ -89,19 +89,23 @@ def get_claude_response(system_prompt: str, user_message: str) -> str:
         headers = {
             'Authorization': f'Bearer {api_key}',
             'Content-Type': 'application/json',
+            'HTTP-Referer': 'https://pt-deck.run.app',
         }
         payload = {
-            'model': 'anthropic/claude-3-5-sonnet-20241022',
+            'model': 'openai/gpt-4o-mini',
             'messages': [
+                {'role': 'system', 'content': system_prompt},
                 {'role': 'user', 'content': user_message}
             ],
-            'system': system_prompt,
             'max_tokens': 1024,
             'temperature': 0.7,
         }
         resp = requests.post('https://openrouter.ai/api/v1/chat/completions', json=payload, headers=headers, timeout=30)
-        resp.raise_for_status()
+        if not resp.ok:
+            return f"[OpenRouter Error] {resp.status_code}: {resp.text}"
         data = resp.json()
+        if 'choices' not in data or not data['choices']:
+            return f"[Error] Unexpected response: {data}"
         return data['choices'][0]['message']['content']
     except Exception as e:
         return f"[Error with OpenRouter] {str(e)}"

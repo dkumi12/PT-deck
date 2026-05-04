@@ -92,7 +92,7 @@ def get_claude_response(system_prompt: str, user_message: str) -> str:
             'HTTP-Referer': 'https://pt-deck.run.app',
         }
         payload = {
-            'model': 'openai/gpt-4o-mini',
+            'model': 'anthropic/claude-sonnet-4',
             'messages': [
                 {'role': 'system', 'content': system_prompt},
                 {'role': 'user', 'content': user_message}

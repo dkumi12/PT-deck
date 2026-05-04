@@ -2,7 +2,17 @@
   "permissions": {
     "allow": [
       "Bash(python -m py_compile backend/app.py)",
-      "Bash(git init *)"
+      "Bash(git init *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git remote *)",
+      "Bash(git branch *)",
+      "Bash(git push *)",
+      "Bash(gcloud config set project *)",
+      "Bash(gcloud builds *)",
+      "Bash(gcloud services *)",
+      "Bash(gcloud run *)",
+      "Bash(curl *)"
     ]
   }
 }

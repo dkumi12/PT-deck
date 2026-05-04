@@ -5,7 +5,6 @@ from flask import Flask, request, jsonify
 from flask_sqlalchemy import SQLAlchemy
 from dotenv import load_dotenv
 import requests
-from anthropic import Anthropic
 
 load_dotenv()
 
@@ -17,13 +16,6 @@ app.config['SQLALCHEMY_DATABASE_URI'] = f'sqlite:///{DB_PATH}'
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 db = SQLAlchemy(app)
-
-# Initialize Anthropic client (uses ANTHROPIC_API_KEY env var)
-# OpenRouter: Set base_url to openrouter, api_key to openrouter key
-client = Anthropic(
-    api_key=os.getenv('OPENROUTER_API_KEY'),
-    base_url='https://openrouter.ai/api/v1'
-)
 
 # ---------- Models ----------
 class Client(db.Model):
@@ -86,19 +78,28 @@ def build_client_context(client_id: int) -> str:
 
 def get_claude_response(system_prompt: str, user_message: str) -> str:
     """Call Claude via OpenRouter and return the assistant's reply."""
-    if not os.getenv('OPENROUTER_API_KEY'):
+    api_key = os.getenv('OPENROUTER_API_KEY')
+    if not api_key:
         return "[Error] OPENROUTER_API_KEY not set"
 
     try:
-        message = client.messages.create(
-            model='claude-3-5-sonnet-20241022',
-            max_tokens=1024,
-            system=system_prompt,
-            messages=[
-                {"role": "user", "content": user_message}
-            ]
-        )
-        return message.content[0].text
+        headers = {
+            'Authorization': f'Bearer {api_key}',
+            'Content-Type': 'application/json',
+        }
+        payload = {
+            'model': 'anthropic/claude-3.5-sonnet',
+            'messages': [
+                {'role': 'user', 'content': user_message}
+            ],
+            'system': system_prompt,
+            'max_tokens': 1024,
+            'temperature': 0.7,
+        }
+        resp = requests.post('https://openrouter.ai/api/v1/chat/completions', json=payload, headers=headers, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        return data['choices'][0]['message']['content']
     except Exception as e:
         return f"[Error with OpenRouter] {str(e)}"
 

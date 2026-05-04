@@ -36,7 +36,10 @@ class SessionFeedback(db.Model):
     notes = db.Column(db.Text, nullable=False)
 
 with app.app_context():
-    db.create_all()
+    try:
+        db.create_all()
+    except Exception:
+        pass
 
 # ---------- System Prompts ----------
 PT_SYSTEM_PROMPT = """You are a senior personal trainer with 15+ years of experience. Your role is to:
@@ -88,7 +91,7 @@ def get_claude_response(system_prompt: str, user_message: str) -> str:
             'Content-Type': 'application/json',
         }
         payload = {
-            'model': 'anthropic/claude-3.5-sonnet',
+            'model': 'anthropic/claude-3-5-sonnet-20241022',
             'messages': [
                 {'role': 'user', 'content': user_message}
             ],

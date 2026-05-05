@@ -229,18 +229,30 @@ Format the response as a JSON object with this structure:
 def format_routine_for_telegram(routine_text: str) -> str:
     """Format routine JSON or text cleanly for Telegram display."""
     try:
-        if routine_text.strip().startswith('{'):
-            routine = json.loads(routine_text)
+        text = routine_text.strip()
+
+        # Remove markdown code blocks if present
+        if text.startswith('```json'):
+            text = text[7:]
+        if text.startswith('```'):
+            text = text[3:]
+        if text.endswith('```'):
+            text = text[:-3]
+        text = text.strip()
+
+        # Try to parse JSON
+        if text.startswith('{'):
+            routine = json.loads(text)
             output = f"📋 {routine.get('program_name', 'Training Program')}\n"
-            output += f"Duration: {routine.get('duration', 'N/A')}\n"
+            output += f"⏱️  Duration: {routine.get('duration', 'N/A')}\n"
             output += "=" * 50 + "\n\n"
 
             for day in routine.get('weekly_schedule', []):
-                output += f"📅 {day['day']} - {day.get('focus', 'Training')}\n"
+                output += f"📅 {day.get('day', 'Day')} - {day.get('focus', 'Training')}\n"
                 output += "-" * 40 + "\n"
 
                 for exercise in day.get('exercises', []):
-                    output += f"\n💪 {exercise['name']}\n"
+                    output += f"\n💪 {exercise.get('name', 'Exercise')}\n"
                     output += f"   Sets: {exercise.get('sets', 'N/A')} | Reps: {exercise.get('reps', 'N/A')} | Rest: {exercise.get('rest', 'N/A')}\n"
                     if exercise.get('notes'):
                         output += f"   💡 {exercise['notes']}\n"
@@ -256,7 +268,7 @@ def format_routine_for_telegram(routine_text: str) -> str:
             return output
         else:
             return routine_text
-    except Exception:
+    except Exception as e:
         return routine_text
 
 # ---------- Telegram Webhook ----------

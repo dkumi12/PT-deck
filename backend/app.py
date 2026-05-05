@@ -226,6 +226,39 @@ Format the response as a JSON object with this structure:
     response = get_claude_response(PT_SYSTEM_PROMPT, prompt)
     return jsonify({'routine': response})
 
+def format_routine_for_telegram(routine_text: str) -> str:
+    """Format routine JSON or text cleanly for Telegram display."""
+    try:
+        if routine_text.strip().startswith('{'):
+            routine = json.loads(routine_text)
+            output = f"📋 {routine.get('program_name', 'Training Program')}\n"
+            output += f"Duration: {routine.get('duration', 'N/A')}\n"
+            output += "=" * 50 + "\n\n"
+
+            for day in routine.get('weekly_schedule', []):
+                output += f"📅 {day['day']} - {day.get('focus', 'Training')}\n"
+                output += "-" * 40 + "\n"
+
+                for exercise in day.get('exercises', []):
+                    output += f"\n💪 {exercise['name']}\n"
+                    output += f"   Sets: {exercise.get('sets', 'N/A')} | Reps: {exercise.get('reps', 'N/A')} | Rest: {exercise.get('rest', 'N/A')}\n"
+                    if exercise.get('notes'):
+                        output += f"   💡 {exercise['notes']}\n"
+
+                output += "\n"
+
+            output += "=" * 50 + "\n"
+            if routine.get('progression'):
+                output += f"\n📈 Progression:\n{routine['progression']}\n"
+            if routine.get('nutrition_notes'):
+                output += f"\n🍗 Nutrition:\n{routine['nutrition_notes']}\n"
+
+            return output
+        else:
+            return routine_text
+    except Exception:
+        return routine_text
+
 # ---------- Telegram Webhook ----------
 TELEGRAM_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
 ACTIVE_CLIENTS = {}
@@ -306,6 +339,58 @@ def telegram_webhook():
             return 'ok'
         except Exception as e:
             send_telegram_message(chat_id, f'❌ Error adding client: {str(e)}')
+            return 'ok'
+
+    if text.startswith('/routine'):
+        client_id = ACTIVE_CLIENTS.get(chat_id)
+        if not client_id:
+            send_telegram_message(chat_id, '❌ Please select a client first: /select <client_id>')
+            return 'ok'
+
+        client = Client.query.get(client_id)
+        if not client:
+            send_telegram_message(chat_id, '❌ Client not found')
+            return 'ok'
+
+        try:
+            parts = text.split(' ', 1)
+            duration = parts[1] if len(parts) > 1 else '4 weeks'
+
+            client_context = build_client_context(client_id)
+            prompt = f"""Generate a detailed {duration} training program for {client.name}.
+
+Focus on: {client.goals or 'general fitness'}
+Medical considerations: {client.medical_notes or 'none'}
+
+Format as JSON with this structure:
+{{
+  "program_name": "string",
+  "duration": "{duration}",
+  "weekly_schedule": [
+    {{
+      "day": "Monday",
+      "focus": "string",
+      "exercises": [
+        {{
+          "name": "Exercise Name",
+          "sets": 3,
+          "reps": "5-8",
+          "rest": "2 min",
+          "notes": "Form tips"
+        }}
+      ]
+    }}
+  ],
+  "progression": "string",
+  "nutrition_notes": "string"
+}}"""
+
+            routine_json = get_claude_response(PT_SYSTEM_PROMPT, prompt)
+            formatted = format_routine_for_telegram(routine_json)
+            send_telegram_message(chat_id, formatted)
+            return 'ok'
+        except Exception as e:
+            send_telegram_message(chat_id, f'❌ Error generating routine: {str(e)}')
             return 'ok'
 
     client_id = ACTIVE_CLIENTS.get(chat_id)

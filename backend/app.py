@@ -271,6 +271,43 @@ def telegram_webhook():
         send_telegram_message(chat_id, f'Selected client: {client.name}')
         return 'ok'
 
+    if text.startswith('/add_client'):
+        try:
+            parts = text.split(' ', 1)
+            if len(parts) < 2:
+                send_telegram_message(chat_id, 'Usage: /add_client Name, Age, Weight, Goals, Medical Notes')
+                return 'ok'
+
+            client_info = parts[1].split(',')
+            if len(client_info) < 3:
+                send_telegram_message(chat_id, 'Usage: /add_client Name, Age, Weight, Goals, Medical Notes')
+                return 'ok'
+
+            name = client_info[0].strip()
+            age = int(client_info[1].strip())
+            weight = float(client_info[2].strip())
+            goals = client_info[3].strip() if len(client_info) > 3 else ''
+            medical_notes = client_info[4].strip() if len(client_info) > 4 else ''
+
+            new_client = Client(
+                name=name,
+                age=age,
+                weight=weight,
+                goals=goals,
+                medical_notes=medical_notes
+            )
+            db.session.add(new_client)
+            db.session.commit()
+
+            send_telegram_message(chat_id, f'✅ Client added!\n\nID: {new_client.id}\nName: {new_client.name}\nAge: {new_client.age}\nWeight: {new_client.weight}kg\nGoals: {new_client.goals}\n\nUse /select {new_client.id} to start coaching!')
+            return 'ok'
+        except ValueError:
+            send_telegram_message(chat_id, '❌ Error: Age and weight must be numbers. Usage: /add_client Name, Age, Weight, Goals, Medical Notes')
+            return 'ok'
+        except Exception as e:
+            send_telegram_message(chat_id, f'❌ Error adding client: {str(e)}')
+            return 'ok'
+
     client_id = ACTIVE_CLIENTS.get(chat_id)
     system = PT_SYSTEM_PROMPT + build_client_context(client_id)
     answer = get_claude_response(system, text)

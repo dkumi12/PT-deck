@@ -2132,6 +2132,7 @@ TELEGRAM_BOT_COMMANDS = [
     {'command': 'client_profile', 'description': 'Show active client profile'},
     {'command': 'client_brain', 'description': 'Summarize client state and risks'},
     {'command': 'log', 'description': 'Log completed session notes'},
+    {'command': 'today_session', 'description': 'Plan today\'s session (session not yet done)'},
     {'command': 'next_session', 'description': 'Plan next workout from memory'},
     {'command': 'review', 'description': 'Review week or month progress'},
     {'command': 'routine', 'description': 'Generate a training program'},
@@ -2198,10 +2199,10 @@ def main_menu_markup() -> dict:
 
 def active_client_menu_markup() -> dict:
     return inline_keyboard([
+        [button('Today\'s Session', 'cmd:today_session'), button('Next Session', 'cmd:next_session')],
         [button('Client Brain', 'cmd:client_brain'), button('Memory', 'cmd:memory')],
-        [button('Next Session', 'cmd:next_session'), button('Review Week', 'cmd:review_week')],
         [button('Generate Routine', 'cmd:routine'), button('Active Routine', 'cmd:active_routine')],
-        [button('Log Session', 'cmd:session_help'), button('Profile', 'cmd:client_profile')],
+        [button('Log Session', 'cmd:session_help'), button('Review Week', 'cmd:review_week')],
         [button('Clients', 'cmd:clients'), button('Help', 'cmd:help')],
     ])
 
@@ -2227,6 +2228,7 @@ def callback_to_text(data: str) -> str:
         'cmd:client_profile': '/client_profile',
         'cmd:client_brain': '/client_brain',
         'cmd:memory': '/memory',
+        'cmd:today_session': '/today_session',
         'cmd:next_session': '/next_session',
         'cmd:review_week': '/review week',
         'cmd:review_month': '/review month',
@@ -2497,6 +2499,7 @@ def telegram_webhook():
             "/active_routine [id|latest|clear] — view or set active plan\n"
             "/routine [duration] — generate a training program\n"
             "/my_routine — retrieve last saved routine\n\n"
+            "/today_session — plan today's session (use this before a session, not /next_session)\n"
             "/next_session — plan the next workout from memory\n"
             "/adjust <instruction> — modify the current plan intelligently\n"
             "/review [week|month] — summarize progress and next focus\n\n"
@@ -3044,6 +3047,75 @@ TRAINING MEMORY
             return 'ok'
         set_active_routine(client_id, rid)
         send_telegram_message(chat_id, f'✅ Active routine set to {rid}.')
+        return 'ok'
+
+    # /today_session
+    if text.startswith('/today_session'):
+        client_id, client = get_active_client_or_reply(chat_id)
+        if not client:
+            return 'ok'
+        today = datetime.now().date()
+        weekday = WEEKDAY_NAMES[today.weekday()]
+        training_memory = build_training_memory(client_id)
+        latest_session_context = build_latest_session_context(client_id)
+        structured_planning = build_structured_planning_context(client_id)
+        prompt = f"""Plan TODAY's training session for {client['name']}.
+
+TODAY IS {today.isoformat()} ({weekday}). This session has NOT yet occurred — we are preparing for it RIGHT NOW, before the session starts.
+
+Use the active routine and training memory below to identify which session falls on {weekday} and plan it.
+
+Return the same structure as a next session plan:
+
+TODAY'S SESSION PLAN - {client['name']}
+
+REASONING SNAPSHOT
+- Today's date: {today.isoformat()} ({weekday})
+- Session type for {weekday} per active routine:
+- Last completed session:
+- What is being progressed:
+- What is being protected:
+
+SESSION FOCUS
+One direct sentence.
+
+WHAT CHANGED FROM LAST SESSION
+3 bullets naming specific changes from the most recent completed session.
+
+WARM-UP / PREP
+3-5 bullets.
+
+MAIN WORK
+Exercise bullets with sets/reps/load/rest and a short coaching cue.
+
+WATCH-OUTS
+Based only on recent logs. No generic boilerplate.
+
+PROGRESSION RULE
+Progress / maintain / regress criteria for today's specific session.
+
+Rules:
+- Today ({weekday}) has NOT been missed. Do NOT say it is missed. Do NOT plan for another day.
+- Find {weekday}'s session in the active routine and use it as the base.
+- Apply the same log-based progression logic as a normal next session plan.
+- If pain or fatigue was logged recently, lead with the safer modification.
+- Keep it concise for Telegram.
+
+TRAINING MEMORY
+{training_memory}
+{structured_planning.get('text') or ''}
+{latest_session_context}"""
+        answer = get_claude_response(
+            PT_SYSTEM_PROMPT,
+            prompt,
+            max_tokens=SESSION_TOKENS.get(chat_id, 2200),
+            history=get_history(chat_id),
+            trace_name='telegram_today_session',
+            trace_metadata=safe_trace_metadata('/today_session', chat_id, client_id, client),
+            trace_tags=['telegram', 'today_session', 'planning'],
+        )
+        append_history(chat_id, text, answer)
+        send_telegram_message(chat_id, answer)
         return 'ok'
 
     # /next_session

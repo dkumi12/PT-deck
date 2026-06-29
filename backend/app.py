@@ -262,7 +262,8 @@ Communication style:
 - Always prioritize safety over intensity
 - Consider age, experience level, and past injuries when programming
 - Ground progress analysis in dated logs and saved client memory
-- If calculating weeks trained, use the actual first log date and today's date from runtime context
+- TRAINING AGE: When a "Training age" figure is provided in the context, use that exact value — do not recalculate weeks from scratch.
+- MISSED SESSIONS: Missed-session counts are log-based estimates. Sessions logged after the session date (e.g. logged Sunday for a Friday session) may not appear as Friday logs. Do not assert a session was definitively missed unless you have strong evidence; say "estimated" or "may have been missed."
 - If the active client or target client is ambiguous, say which client you are analyzing and why
 
 For routine generation, format output as JSON with clear structure."""
@@ -990,7 +991,7 @@ def build_training_memory(client_id: int, include_profile: bool = True) -> str:
                     f"Planned this week: {', '.join(timeline.get('planned_this_week', [])) or 'none'}",
                     f"Logged this week: {', '.join(timeline.get('logged_this_week', [])) or 'none'}",
                     f"Next planned session date: {timeline.get('next_planned_session_date') or 'unknown'}",
-                    f"Missed scheduled dates (log-based estimate): {', '.join(timeline.get('missed_scheduled_dates', [])) or 'none'}",
+                    f"Missed scheduled dates (log-based estimate — sessions logged after session date may not appear): {', '.join(timeline.get('missed_scheduled_dates', [])) or 'none'}",
                 ])
             else:
                 schedule_lines.extend([
@@ -2055,7 +2056,12 @@ def format_generic_json_for_telegram(data: dict) -> str:
 def format_routine_for_telegram(routine_text: str) -> str:
     routine = extract_json_object(routine_text)
     if not routine:
-        return strip_markdown_for_telegram(routine_text)
+        clean = strip_markdown_for_telegram(routine_text)
+        stripped = clean.strip()
+        # If it still looks like raw JSON after stripping, signal formatting failure
+        if stripped.startswith('{') or ('"weekly_schedule"' in stripped and '"exercises"' in stripped):
+            return ''
+        return clean
 
     if 'weekly_schedule' not in routine:
         return format_generic_json_for_telegram(routine)
@@ -2243,11 +2249,16 @@ def parse_track(text: str):
         return None
 
     exercise = parts[0]
-    weight_str = parts[1]
-    try:
-        weight = float(weight_str.lower().replace('kg', '').replace('lbs', '').strip())
-    except ValueError:
-        weight = 0.0
+    weight_str = parts[1].strip()
+    weight_lower = weight_str.lower()
+    numeric_match = re.search(r'\d+(?:\.\d+)?', weight_str)
+    raw_value = float(numeric_match.group(0)) if numeric_match else 0.0
+    if re.search(r'\blbs?\b|\bpounds?\b', weight_lower):
+        weight = round(raw_value * 0.453592, 2)
+        weight_unit = 'lbs'
+    else:
+        weight = raw_value
+        weight_unit = 'kg'
 
     # sets and reps either as two parts or "4x8" in one part
     if len(parts) == 4:
@@ -2271,7 +2282,7 @@ def parse_track(text: str):
 
     if not exercise:
         return None
-    return {'exercise': exercise, 'weight': weight, 'sets': sets, 'reps': reps}
+    return {'exercise': exercise, 'weight': weight, 'weight_unit': weight_unit, 'weight_raw': raw_value, 'sets': sets, 'reps': reps}
 
 def coerce_client_field(field: str, value: str):
     if field == 'age':
@@ -2335,6 +2346,23 @@ def format_client_profile(client: dict) -> str:
         if value not in (None, ''):
             lines.append(f"{label}: {value}")
     return "\n".join(lines)
+
+def get_cached_next_session_plan(client_id: int, within_seconds: int = 90):
+    """Return the most recent next-session plan if generated within the cooldown window, else None."""
+    docs = list(db.collection('planned_sessions').where('client_id', '==', client_id).stream())
+    if not docs:
+        return None
+    plans = sorted([d.to_dict() for d in docs], key=lambda x: x.get('created_at', ''), reverse=True)
+    latest = plans[0] if plans else None
+    if not latest or not latest.get('created_at') or not latest.get('plan_text'):
+        return None
+    try:
+        created = datetime.fromisoformat(latest['created_at'])
+        if (datetime.now() - created).total_seconds() < within_seconds:
+            return latest
+    except (ValueError, TypeError):
+        pass
+    return None
 
 def get_active_client_or_reply(chat_id: int):
     client_id = get_active_client(chat_id)
@@ -2407,6 +2435,13 @@ def telegram_webhook():
             chat_id,
             f"⛔ Access denied.\nYour chat ID is {chat_id}.\nShare it with the bot owner to get access."
         )
+        return 'ok'
+
+    # ---- Non-text message types (voice, photo, etc.) ----
+    if not text and not callback:
+        msg_type = next((t for t in ('voice', 'audio', 'video', 'photo', 'document', 'sticker') if t in msg), None)
+        if msg_type:
+            send_telegram_message(chat_id, 'Voice and media messages are not supported. Please type your session notes as text.')
         return 'ok'
 
     if callback and callback.get('data', '').startswith('select:'):
@@ -2857,10 +2892,11 @@ def telegram_webhook():
             'sets': parsed['sets'],
             'reps': parsed['reps'],
         })
+        unit_note = f" (converted from {parsed['weight_raw']}lbs)" if parsed.get('weight_unit') == 'lbs' else ""
         send_telegram_message(
             chat_id,
             f"✅ Tracked for {client['name']}:\n"
-            f"   {parsed['exercise']} — {parsed['weight']}kg | {parsed['sets']} sets x {parsed['reps']} reps"
+            f"   {parsed['exercise']} — {parsed['weight']}kg{unit_note} | {parsed['sets']} sets x {parsed['reps']} reps"
         )
         return 'ok'
 
@@ -3014,6 +3050,10 @@ TRAINING MEMORY
     if text.startswith('/next_session'):
         client_id, client = get_active_client_or_reply(chat_id)
         if not client:
+            return 'ok'
+        cached = get_cached_next_session_plan(client_id, within_seconds=90)
+        if cached:
+            send_telegram_message(chat_id, cached['plan_text'])
             return 'ok'
         result = run_next_session_workflow(
             chat_id=chat_id,

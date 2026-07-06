@@ -1111,6 +1111,15 @@ def build_training_memory(client_id: int, include_profile: bool = True) -> str:
             lines.append(f"- {note.get('date')}: {shorten_text(clean_note_for_display(note.get('notes')), MAX_NOTE_CONTEXT_CHARS)}{suffix}")
         sections.append("\n".join(lines))
 
+    insight_docs = list(db.collection('client_insights').where('client_id', '==', client_id).stream())
+    if insight_docs:
+        insights = sorted([d.to_dict() for d in insight_docs], key=lambda x: x.get('date', ''), reverse=True)[:6]
+        lines = ["\n\n--- ACCUMULATED COACHING INSIGHTS ---"]
+        lines.append("(AI-generated observations from session logs, most recent first)")
+        for ins in insights:
+            lines.append(f"- {ins.get('date')}: {ins.get('insight', '')}")
+        sections.append("\n".join(lines))
+
     cancelled_docs = list(db.collection('cancelled_sessions').where('client_id', '==', client_id).stream())
     if cancelled_docs:
         cancelled = sorted([d.to_dict() for d in cancelled_docs], key=lambda x: x.get('date', ''), reverse=True)[:10]
@@ -1279,6 +1288,143 @@ class NextSessionState(TypedDict):
     repaired: bool
     planned_session_id: int
 
+def ai_extract_structured_log_fields(notes: str) -> dict:
+    """AI-powered structured extraction from session logs. Falls back to regex on failure."""
+    if not notes or len(notes.strip()) < 30:
+        return extract_structured_log_fields(notes)
+
+    prompt = f"""Extract structured training data from this session log. Return JSON only, no explanation.
+
+Required JSON fields:
+- session_type: one of "upper_body","lower_body","full_body","cardio","recovery_mobility","kettlebell_skill","unspecified"
+- exercises: [{{"name":"string","sets":int_or_null,"reps":int_or_range_string_or_null,"weight_kg":float_or_null}}]
+- loads: [{{"value":float,"unit":"kg or lbs"}}]
+- set_rep_mentions: [{{"sets":int,"reps":int_or_null}}]
+- pain_mentions: ["string"]
+- wins: ["string describing a positive outcome or achievement"]
+- risks: ["string describing a concern or risk"]
+- rpe: float_or_null
+
+SESSION LOG:
+{shorten_text(notes, 2000)}"""
+
+    result = get_claude_response(
+        "You are a data extraction tool for training logs. Return only valid JSON matching the requested schema. No prose, no markdown fences.",
+        prompt,
+        max_tokens=600,
+        trace_name='log_ai_extraction',
+        trace_tags=['log', 'extraction', 'ai'],
+    )
+
+    if is_model_error_text(result) or not result:
+        return extract_structured_log_fields(notes)
+
+    parsed = extract_json_object(result)
+    if not parsed:
+        return extract_structured_log_fields(notes)
+
+    try:
+        exercises = []
+        for ex in parsed.get('exercises') or []:
+            name = ex.get('name')
+            if not name:
+                continue
+            entry = {'name': str(name)}
+            if ex.get('sets') is not None:
+                try:
+                    entry['sets'] = int(ex['sets'])
+                except (TypeError, ValueError):
+                    pass
+            if ex.get('reps') is not None:
+                entry['reps'] = ex['reps']
+            if ex.get('weight_kg') is not None:
+                try:
+                    entry['weight_kg'] = float(ex['weight_kg'])
+                except (TypeError, ValueError):
+                    pass
+            exercises.append(entry)
+
+        loads = []
+        for load in parsed.get('loads') or []:
+            try:
+                loads.append({'value': float(load['value']), 'unit': str(load['unit'])})
+            except (TypeError, ValueError, KeyError):
+                pass
+
+        set_rep_mentions = []
+        for sr in parsed.get('set_rep_mentions') or []:
+            try:
+                reps = int(sr['reps']) if sr.get('reps') is not None else None
+                set_rep_mentions.append({'sets': int(sr['sets']), 'reps': reps})
+            except (TypeError, ValueError, KeyError):
+                pass
+
+        pain_mentions = [str(p) for p in (parsed.get('pain_mentions') or []) if p][:8]
+        wins = [str(w) for w in (parsed.get('wins') or []) if w][:8]
+        risks = [str(r) for r in (parsed.get('risks') or []) if r][:8]
+        rpe_raw = parsed.get('rpe')
+        pain_scores = []
+        if rpe_raw is not None:
+            try:
+                pain_scores = [float(rpe_raw)]
+            except (TypeError, ValueError):
+                pass
+
+        compact = ' '.join(notes.split())
+        return {
+            'session_type': str(parsed.get('session_type') or 'unspecified'),
+            'exercises': exercises[:12],
+            'loads': loads[:12],
+            'set_rep_mentions': set_rep_mentions[:12],
+            'pain_mentions': pain_mentions,
+            'pain_scores': pain_scores,
+            'wins': wins,
+            'risks': risks,
+            'summary_preview': shorten_text(compact, 500),
+            'has_pain': bool(pain_mentions),
+            'has_load_data': bool(loads),
+            'has_exercise_data': bool(exercises),
+            'ai_extracted': True,
+        }
+    except Exception:
+        return extract_structured_log_fields(notes)
+
+
+def generate_client_insight(client: dict, notes: str, session_date: str) -> str | None:
+    """Generate a single accumulated coaching insight from a session log."""
+    if not notes or len(notes.strip()) < 50:
+        return None
+    client_name = client.get('name', 'the client')
+    context_parts = []
+    if client.get('goals'):
+        context_parts.append(f"Goals: {client['goals']}")
+    if client.get('medical_notes'):
+        context_parts.append(f"Medical: {client['medical_notes']}")
+    if client.get('phase'):
+        context_parts.append(f"Phase: {client['phase']}")
+    client_context = '. '.join(context_parts) or 'No additional context.'
+
+    prompt = f"""Session log for {client_name} on {session_date}:
+
+{shorten_text(notes, 1500)}
+
+Client context: {client_context}
+
+In 1-2 sentences, state the single most useful coaching insight from this session for future planning. Be specific and factual — name actual exercises, weights, or observations. Focus on: load tolerance, progression signals, technique, pain/injury updates, or behavioral patterns. Do not use generic phrases."""
+
+    result = get_claude_response(
+        "You are a coaching analyst. Extract the single most important insight from a training session for a PT's planning notes. Be concise, specific, and factual.",
+        prompt,
+        max_tokens=150,
+        trace_name='client_insight_generation',
+        trace_tags=['log', 'insight', 'intelligence'],
+    )
+
+    if is_model_error_text(result) or not result or len(result.strip()) < 15:
+        return None
+    return result.strip()
+
+
 def build_log_ingestion_graph():
     if StateGraph is None:
         return None
@@ -1298,7 +1444,7 @@ def build_log_ingestion_graph():
     def extract_structure(state: LogIngestionState) -> LogIngestionState:
         items = []
         for item in state['items']:
-            structured = extract_structured_log_fields(item['notes'])
+            structured = ai_extract_structured_log_fields(item['notes'])
             items.append({**item, 'structured': structured})
         return {**state, 'items': items}
 
@@ -2927,6 +3073,21 @@ def telegram_webhook():
                 },
                 tags=['telegram', 'log', 'firestore'],
             )
+            try:
+                insight_text = generate_client_insight(client, item['notes'], item['stored_date'])
+                if insight_text:
+                    iid = next_id('client_insights')
+                    db.collection('client_insights').document(str(iid)).set({
+                        'id': iid,
+                        'client_id': client_id,
+                        'date': item['stored_date'],
+                        'insight': insight_text,
+                        'source_feedback_id': fid,
+                        'created_at': datetime.now().isoformat(),
+                    })
+            except Exception:
+                pass
+
             comparison = compare_completed_log_to_plan(client_id, fid, item_with_entry)
             if comparison:
                 trace_tool_event(

@@ -265,6 +265,7 @@ Communication style:
 - TRAINING AGE: When a "Training age" figure is provided in the context, use that exact value — do not recalculate weeks from scratch.
 - MISSED SESSIONS: Missed-session counts are log-based estimates. Sessions logged after the session date (e.g. logged Sunday for a Friday session) may not appear as Friday logs. Do not assert a session was definitively missed unless you have strong evidence; say "estimated" or "may have been missed."
 - If the active client or target client is ambiguous, say which client you are analyzing and why
+- PERSPECTIVE: You are always speaking to the personal trainer (David), not to the client. Refer to clients in the third person at all times (e.g. "Ann Marie completed..." not "You completed..."). Never address the client directly, never use "you" or "your" to mean the client.
 
 For routine generation, format output as JSON with clear structure."""
 
@@ -400,7 +401,7 @@ def is_probable_exercise_name(name: str) -> bool:
     if lower in blocked or any(token in lower for token in ('session log', 'date:', 'warm-up')):
         return False
     return bool(re.search(
-        r'\b(squat|deadlift|rdl|press|row|pulldown|push|lunge|bridge|swing|clean|halo|slingshot|curl|dip|plank|bug|walk|extension|kickback|thruster|calf|bike|stretch)\b',
+        r'\b(squat|deadlift|rdl|press|row|pull|pulldown|push|lunge|bridge|swing|clean|snatch|windmill|hinge|carry|pallof|halo|slingshot|curl|dip|plank|bug|walk|extension|kickback|thruster|calf|bike|stretch|incline|goblet|turkish|getup|get-up|step|raise|fly|flye|crunch|sit-up|situp|chop|rotation|twist|farmer|sled|band|cable|box|jump|hop|sprint|run|jog|slam|throw|toss|press)\b',
         lower,
     ))
 
@@ -439,6 +440,8 @@ def extract_structured_log_fields(notes: str) -> dict:
     exercise_patterns = [
         r'(?:^|\n|\|)\s*(?:\d+[\).]?\s*)?([A-Z][A-Za-z0-9 /&+\-→()]+?)\s*(?:feedback|:|–|-)\s*',
         r'(?:^|\n|\|)\s*(?:\d+[\).]?\s*)?([A-Z][A-Za-z0-9 /&+\-→()]+?)\s*[–-]\s*(?:\d+\s*(?:sets?|×|x)|performed|completed)',
+        # numbered list format: "1. Exercise Name\n- bullets" or "Exercise Name | load | sets"
+        r'(?:^|\n)\s*\d+[\).]\s*([A-Z][A-Za-z0-9 /&+\-→()]+?)\s*\n',
     ]
     for pattern in exercise_patterns:
         for match in re.finditer(pattern, text):
@@ -603,10 +606,20 @@ def get_training_timeline(client_id: int) -> dict:
     week_end = week_start + timedelta(days=6)
     logged_this_week = [date for date in unique_training_dates if week_start <= date <= week_end]
     planned_this_week = scheduled_dates_between(week_start, week_end, target_weekdays)
+    cancelled_docs = list(db.collection('cancelled_sessions').where('client_id', '==', client_id).stream())
+    excused_dates = {
+        parse_iso_date(c.get('date'))
+        for c in [d.to_dict() for d in cancelled_docs]
+        if c.get('reason_category') != 'no_show' and parse_iso_date(c.get('date'))
+    }
+
     if target_sessions:
         if target_weekdays:
             scheduled_elapsed = scheduled_dates_between(first_date, today, target_weekdays)
-            missed_scheduled_dates = [date for date in scheduled_elapsed if date not in unique_training_dates]
+            missed_scheduled_dates = [
+                date for date in scheduled_elapsed
+                if date not in unique_training_dates and date not in excused_dates
+            ]
             expected_sessions = len(scheduled_elapsed)
             missed_session_estimate = len(missed_scheduled_dates)
         else:
@@ -1098,6 +1111,26 @@ def build_training_memory(client_id: int, include_profile: bool = True) -> str:
             lines.append(f"- {note.get('date')}: {shorten_text(clean_note_for_display(note.get('notes')), MAX_NOTE_CONTEXT_CHARS)}{suffix}")
         sections.append("\n".join(lines))
 
+    cancelled_docs = list(db.collection('cancelled_sessions').where('client_id', '==', client_id).stream())
+    if cancelled_docs:
+        cancelled = sorted([d.to_dict() for d in cancelled_docs], key=lambda x: x.get('date', ''), reverse=True)[:10]
+        reason_labels = {
+            'weather': 'Weather/Environmental',
+            'illness': 'Illness',
+            'injury': 'Injury',
+            'travel': 'Travel',
+            'pt_unavailable': 'PT Unavailable',
+            'personal': 'Personal/Family',
+            'no_show': 'No-Show (behavioral)',
+            'unspecified': 'Unspecified',
+        }
+        lines = ["\n\n--- SESSION CANCELLATIONS (excused absences not counted as behavioral misses) ---"]
+        for c in cancelled:
+            label = reason_labels.get(c.get('reason_category', ''), c.get('reason_category', 'unknown'))
+            note = f" — {c['notes']}" if c.get('notes') else ''
+            lines.append(f"- {c.get('date')}: {label}{note}")
+        sections.append("\n".join(lines))
+
     return "".join(sections)
 
 # ---------- AI observability ----------
@@ -1430,6 +1463,18 @@ def validate_next_session_answer(answer: str, client: dict, timeline: dict, plan
         )
         if any(phrase in lower for phrase in risky_phrases):
             errors.append('claims Friday was missed despite no missed scheduled dates in timeline')
+
+    today_weekday = WEEKDAY_NAMES[datetime.now().weekday()].lower()
+    today_risky = [
+        'missed today',
+        f"missed today's {today_weekday}",
+        f"missing today's {today_weekday}",
+        f"{today_weekday} was missed",
+        f"today's {today_weekday} session was missed",
+        f"missed {today_weekday} (today)",
+    ]
+    if any(phrase in lower for phrase in today_risky):
+        errors.append(f"falsely claims today's {today_weekday} session is missed — today has not passed yet")
 
     target_weekdays = [str(day).lower() for day in timeline.get('target_weekdays', [])]
     if target_weekdays and 'tuesday/thursday' in lower and not {'tuesday', 'thursday'}.intersection(target_weekdays):
@@ -2141,6 +2186,7 @@ TELEGRAM_BOT_COMMANDS = [
     {'command': 'progress', 'description': 'View workout logs and notes'},
     {'command': 'adjust', 'description': 'Adjust current plan intelligently'},
     {'command': 'track', 'description': 'Log workout data'},
+    {'command': 'miss', 'description': 'Log a cancelled session with a reason (weather, illness, etc.)'},
     {'command': 'help', 'description': 'Show commands'},
 ]
 
@@ -2244,15 +2290,25 @@ def callback_to_text(data: str) -> str:
     return mapping.get(data, '/menu')
 
 def parse_track(text: str):
-    """Parse /track Exercise | weight | sets | reps — returns dict or None."""
+    """Parse /track Exercise | weight | sets | reps [| date: YYYY-MM-DD] — returns dict or None."""
     body = text[len('/track'):].strip()
-    parts = [p.strip() for p in body.split('|', maxsplit=3)]
+    parts = [p.strip() for p in body.split('|', maxsplit=4)]
     if len(parts) < 3:
         return None
+
+    # Extract optional date override from 5th field
+    date_override = None
+    if len(parts) == 5:
+        date_field = parts[4]
+        if re.search(r'date\s*:', date_field, re.IGNORECASE):
+            date_str = re.sub(r'date\s*:\s*', '', date_field, flags=re.IGNORECASE).strip()
+            date_override = parse_iso_date(date_str)
+        parts = parts[:4]
 
     exercise = parts[0]
     weight_str = parts[1].strip()
     weight_lower = weight_str.lower()
+    is_bodyweight = bool(re.search(r'\b(bw|bodyweight|body\s+weight)\b', weight_lower))
     numeric_match = re.search(r'\d+(?:\.\d+)?', weight_str)
     raw_value = float(numeric_match.group(0)) if numeric_match else 0.0
     if re.search(r'\blbs?\b|\bpounds?\b', weight_lower):
@@ -2284,7 +2340,69 @@ def parse_track(text: str):
 
     if not exercise:
         return None
-    return {'exercise': exercise, 'weight': weight, 'weight_unit': weight_unit, 'weight_raw': raw_value, 'sets': sets, 'reps': reps}
+    return {
+        'exercise': exercise,
+        'weight': weight,
+        'weight_unit': weight_unit,
+        'weight_raw': raw_value,
+        'is_bodyweight': is_bodyweight,
+        'sets': sets,
+        'reps': reps,
+        'date_override': date_override.isoformat() if date_override else None,
+    }
+
+CANCELLATION_REASON_MAP = {
+    'weather': 'weather', 'heat': 'weather', 'cold': 'weather',
+    'storm': 'weather', 'rain': 'weather', 'flood': 'weather',
+    'illness': 'illness', 'sick': 'illness', 'unwell': 'illness', 'fever': 'illness',
+    'injury': 'injury', 'hurt': 'injury',
+    'travel': 'travel', 'away': 'travel', 'trip': 'travel',
+    'pt': 'pt_unavailable', 'trainer': 'pt_unavailable', 'unavailable': 'pt_unavailable',
+    'personal': 'personal', 'family': 'personal', 'emergency': 'personal',
+    'no_show': 'no_show', 'noshow': 'no_show', 'skip': 'no_show', 'skipped': 'no_show',
+}
+
+CANCELLATION_REASON_LABELS = {
+    'weather': 'Weather/Environmental',
+    'illness': 'Illness',
+    'injury': 'Injury',
+    'travel': 'Travel',
+    'pt_unavailable': 'PT Unavailable',
+    'personal': 'Personal/Family',
+    'no_show': 'No-Show (behavioral)',
+    'unspecified': 'Unspecified',
+}
+
+def parse_miss_entry(text: str):
+    body = text[len('/miss'):].strip()
+    if not body:
+        return None
+    parts = [p.strip() for p in body.split('|')]
+    first = parts[0].strip()
+    date_override = None
+    reason_raw = ''
+    notes = ''
+    parsed_date = parse_iso_date(first)
+    if not parsed_date and len(first) <= 20:
+        parsed_date = parse_log_entry_date(f"date: {first}")
+    if parsed_date:
+        date_override = parsed_date.isoformat()
+        reason_raw = parts[1].strip().lower() if len(parts) > 1 else ''
+        notes = parts[2].strip() if len(parts) > 2 else ''
+    else:
+        reason_raw = first.lower()
+        notes = parts[1].strip() if len(parts) > 1 else ''
+    reason_category = 'unspecified'
+    for key, canonical in CANCELLATION_REASON_MAP.items():
+        if key in reason_raw:
+            reason_category = canonical
+            break
+    return {
+        'date': date_override or datetime.now().date().isoformat(),
+        'reason_category': reason_category,
+        'reason_raw': reason_raw,
+        'notes': notes,
+    }
 
 def coerce_client_field(field: str, value: str):
     if field == 'age':
@@ -2491,7 +2609,11 @@ def telegram_webhook():
             "/log <notes> — log a session note\n"
             "/session Name | status | RPE 7 | notes — structured session log\n"
             "/track Exercise | weight | sets | reps — log workout data\n"
-            "  e.g. /track Squat | 100kg | 4 | 6\n\n"
+            "  e.g. /track Squat | 100kg | 4 | 6\n"
+            "  retroactive: /track Squat | 100kg | 4 | 6 | date: 2026-07-01\n"
+            "/miss reason [| notes] — log a cancelled session\n"
+            "  reasons: weather, illness, injury, travel, pt, personal, no_show\n"
+            "  e.g. /miss weather | gym closed due to heat\n\n"
             "PROGRESS & ROUTINES\n"
             "/feedback — view logged notes for active client\n"
             "/progress — view workout log + recent notes\n"
@@ -2882,24 +3004,33 @@ def telegram_webhook():
             return 'ok'
         parsed = parse_track(text)
         if not parsed:
-            send_telegram_message(chat_id, 'Usage: /track Exercise | weight | sets | reps\ne.g. /track Squat | 100kg | 4 | 6\nor: /track Squat | 100 | 4x6')
+            send_telegram_message(chat_id, 'Usage: /track Exercise | weight | sets | reps\ne.g. /track Squat | 100kg | 4 | 6\nor: /track Squat | 100 | 4x6\nOptional date: /track Squat | 100kg | 4 | 6 | date: 2026-07-01')
             return 'ok'
+        if parsed['weight'] == 0.0 and not parsed.get('is_bodyweight'):
+            send_telegram_message(chat_id,
+                f"⚠️ Weight couldn't be parsed for '{parsed['exercise']}'.\n"
+                "Check format: /track Exercise | 20kg | 3 | 10\n"
+                "For bodyweight: /track Push-Up | BW | 3 | 10")
+            return 'ok'
+        log_date = parsed.get('date_override') or datetime.now().date().isoformat()
         today = datetime.now().date().isoformat()
         lid = next_id('workout_logs')
         db.collection('workout_logs').document(str(lid)).set({
             'id': lid,
             'client_id': client_id,
-            'date': today,
+            'date': log_date,
             'exercise': parsed['exercise'],
             'weight': parsed['weight'],
             'sets': parsed['sets'],
             'reps': parsed['reps'],
         })
         unit_note = f" (converted from {parsed['weight_raw']}lbs)" if parsed.get('weight_unit') == 'lbs' else ""
+        bw_note = " (bodyweight)" if parsed.get('is_bodyweight') else ""
+        date_note = f"\n   Session date: {log_date}" if log_date != today else ""
         send_telegram_message(
             chat_id,
             f"✅ Tracked for {client['name']}:\n"
-            f"   {parsed['exercise']} — {parsed['weight']}kg{unit_note} | {parsed['sets']} sets x {parsed['reps']} reps"
+            f"   {parsed['exercise']} — {parsed['weight']}kg{unit_note}{bw_note} | {parsed['sets']} sets x {parsed['reps']} reps{date_note}"
         )
         return 'ok'
 
@@ -3123,9 +3254,15 @@ TRAINING MEMORY
         client_id, client = get_active_client_or_reply(chat_id)
         if not client:
             return 'ok'
-        cached = get_cached_next_session_plan(client_id, within_seconds=90)
+        cached = get_cached_next_session_plan(client_id, within_seconds=300)
         if cached:
-            send_telegram_message(chat_id, cached['plan_text'])
+            try:
+                created = datetime.fromisoformat(cached['created_at'])
+                mins_ago = max(1, int((datetime.now() - created).total_seconds() // 60))
+                age_note = f"[Plan from {mins_ago}min ago — use /next_session again to regenerate]\n\n"
+            except Exception:
+                age_note = "[Recent plan]\n\n"
+            send_telegram_message(chat_id, age_note + cached['plan_text'])
             return 'ok'
         result = run_next_session_workflow(
             chat_id=chat_id,
@@ -3343,6 +3480,44 @@ TRAINING MEMORY
             send_telegram_message(chat_id, f'❌ Error generating routine: {str(e)}')
         return 'ok'
 
+    # /miss — log a cancelled/missed session with a reason
+    if text.startswith('/miss'):
+        client_id, client = get_active_client_or_reply(chat_id)
+        if not client:
+            return 'ok'
+        parsed = parse_miss_entry(text)
+        if not parsed:
+            send_telegram_message(chat_id,
+                'Log a cancelled session with a reason:\n\n'
+                '/miss reason [| notes]\n'
+                '/miss date | reason | notes\n\n'
+                'Reasons: weather, illness, injury, travel, pt, personal, no_show\n\n'
+                'Examples:\n'
+                '/miss weather\n'
+                '/miss illness | client had fever\n'
+                '/miss 2026-07-01 | weather | extreme heat, gym closed')
+            return 'ok'
+        mid = next_id('cancelled_sessions')
+        db.collection('cancelled_sessions').document(str(mid)).set({
+            'id': mid,
+            'client_id': client_id,
+            'date': parsed['date'],
+            'reason_category': parsed['reason_category'],
+            'reason_raw': parsed['reason_raw'],
+            'notes': parsed['notes'],
+            'created_at': datetime.now().isoformat(),
+        })
+        label = CANCELLATION_REASON_LABELS.get(parsed['reason_category'], parsed['reason_category'])
+        is_excused = parsed['reason_category'] != 'no_show'
+        excused_note = "Marked as excused — won't count as a behavioral miss in adherence stats." if is_excused else "Logged as client no-show."
+        notes_line = f"\nNotes: {parsed['notes']}" if parsed['notes'] else ''
+        send_telegram_message(chat_id,
+            f"📅 Cancellation logged for {client['name']}\n"
+            f"Date: {parsed['date']}\n"
+            f"Reason: {label}\n"
+            f"{excused_note}{notes_line}")
+        return 'ok'
+
     # General PT chat
     client_id = get_active_client(chat_id)
     referenced_client = find_client_reference(text)
@@ -3363,6 +3538,9 @@ TRAINING MEMORY
         trace_metadata=safe_trace_metadata('free_text', chat_id, client_id, trace_client),
         trace_tags=['telegram', 'chat'],
     )
+    if is_model_error_text(answer):
+        send_telegram_message(chat_id, '⚠️ The AI service is temporarily unavailable. Please try again in a moment.')
+        return 'ok'
     append_history(chat_id, text, answer)
     send_telegram_message(chat_id, answer)
     return 'ok'

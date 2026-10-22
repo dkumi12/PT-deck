@@ -178,6 +178,45 @@ gcloud run logs read pt-deck --limit=50
 gcloud run services describe pt-deck
 ```
 
+## Agent Observability
+
+PT Deck now includes the first LangChain/LangSmith integration layer:
+
+- LangSmith traces wrap the OpenRouter model call used by Telegram and API workflows.
+- Trace metadata includes workflow name, hashed Telegram chat ID, client ID, client name, schedule, active routine ID, model, and prompt-size stats.
+- LangChain tool wrappers expose Firestore-backed client profile, timeline, memory, and latest-session context for agent workflows.
+- LangGraph now runs `/log` date extraction and `/next_session` planning with validation/repair before Telegram receives the plan.
+- New `/log` entries are saved with structured fields such as session type, exercises, loads, set/rep mentions, pain scores, wins, and risks.
+- `/next_session` now builds a deterministic structured planning snapshot from recent logs before generation, so the model sees latest exercises, load evidence, pain/risk flags, repeated movements, readiness wins, and session-type patterns.
+- `/next_session` saves every generated plan to Firestore `planned_sessions`, giving the bot memory of what it prescribed versus what was later logged.
+- `/log` now compares completed session notes against the most relevant AI-planned session and stores adherence/mismatch data in Firestore `plan_comparisons`.
+- `/client_brain` summarizes the active client's current state, risks, planned-vs-completed patterns, next priorities, and data gaps.
+- `/setup_commands` syncs the Telegram command menu from the app's command registry.
+
+Current `/log` graph:
+
+```text
+extract_dates -> extract_structure -> summarize_dates -> compare_plan_to_completed_log
+```
+
+Current `/next_session` graph:
+
+```text
+load_context -> structured_planning_snapshot -> generate_plan -> validate_plan -> repair_plan if needed -> finalize -> save_plan_memory
+```
+
+Enable tracing locally or in Cloud Run:
+
+```env
+LANGSMITH_TRACING=true
+LANGSMITH_API_KEY=lsv2_your-langsmith-key
+LANGSMITH_PROJECT=pt-deck-production
+LANGCHAIN_CALLBACKS_BACKGROUND=false
+LANGSMITH_TRACE_PROMPTS=true
+```
+
+Set `LANGSMITH_TRACE_PROMPTS=false` if you want LangSmith to store metadata and previews without full client prompts/responses.
+
 ## Troubleshooting
 
 **Telegram not responding?**

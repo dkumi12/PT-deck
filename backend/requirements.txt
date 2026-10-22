@@ -1,5 +1,8 @@
 Flask==3.0.3
-Flask-SQLAlchemy==3.1.1
+google-cloud-firestore==2.19.0
 requests==2.31.0
 python-dotenv==1.0.1
 gunicorn==22.0.0
+langsmith==0.4.43
+langchain-core==1.1.2
+langgraph==1.0.4
